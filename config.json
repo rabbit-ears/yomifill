@@ -1,0 +1,21 @@
+{
+    "dictionary_path": "",
+    "pitch_dictionary_path": "",
+    "term_dictionary_path": "",
+    "decks": [],
+    "expression_field": "Expression",
+    "expression_reading_field": "ExpressionReading",
+    "frequency_field": "Frequency",
+    "frequency_sort_field": "FreqSort",
+    "pitch_positions_field": "PitchPosition",
+    "pitch_categories_field": "PitchCategories",
+    "glossary_field": "MainDefinition",
+    "furigana_field": "ExpressionFurigana",
+    "sentence_field": "Sentence",
+    "sentence_furigana_field": "SentenceFurigana",
+    "overwrite_existing": false,
+    "processed_tag": "yomifill",
+    "skip_tagged": true,
+    "auto_run_on_sync": false,
+    "auto_run_on_profile_open": false
+}
