@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Optional
+from typing import Callable, Optional
 
 from aqt import mw
 from anki.notes import Note
@@ -129,10 +129,13 @@ def update_notes(
     frequency_sort_field: str,
     overwrite: bool,
     dictionary: Optional[FreqDictionary] = None,
+    dictionary_loader: Optional[Callable[[], Optional[FreqDictionary]]] = None,
     pitch_dictionary: Optional[FreqDictionary] = None,
+    pitch_dictionary_loader: Optional[Callable[[], Optional[FreqDictionary]]] = None,
     pitch_positions_field: str = "",
     pitch_categories_field: str = "",
     term_dictionary: Optional[TermDictionary] = None,
+    term_dictionary_loader: Optional[Callable[[], Optional[TermDictionary]]] = None,
     glossary_field: str = "",
     furigana_field: str = "",
     sentence_field: str = "",
@@ -143,8 +146,9 @@ def update_notes(
     """Update notes in the specified decks with frequency, pitch, glossary,
     furigana, reading, and sentence furigana data.
 
-    All dictionaries are optional. Missing dictionaries simply mean the
-    corresponding fields won't be filled.
+    Dictionaries can be passed directly or as lazy loaders (callables that
+    return the dictionary). Loaders are only called when a note actually
+    needs data from that dictionary. All dictionaries are optional.
 
     When a term_dictionary is provided, inflected expressions are deinflected
     to their dictionary form. The Expression field is updated with the dictionary
@@ -156,8 +160,38 @@ def update_notes(
     if col is None:
         return 0, 0
 
-    if dictionary is None and pitch_dictionary is None and term_dictionary is None:
+    # Check that at least one dictionary source is available
+    has_any = (
+        dictionary is not None or dictionary_loader is not None
+        or pitch_dictionary is not None or pitch_dictionary_loader is not None
+        or term_dictionary is not None or term_dictionary_loader is not None
+    )
+    if not has_any:
         return 0, 0
+
+    # Lazy dictionary resolution helpers
+    _resolved: dict[str, bool] = {}
+
+    def _get_dict() -> Optional[FreqDictionary]:
+        nonlocal dictionary
+        if dictionary is None and dictionary_loader and "freq" not in _resolved:
+            _resolved["freq"] = True
+            dictionary = dictionary_loader()
+        return dictionary
+
+    def _get_pitch_dict() -> Optional[FreqDictionary]:
+        nonlocal pitch_dictionary
+        if pitch_dictionary is None and pitch_dictionary_loader and "pitch" not in _resolved:
+            _resolved["pitch"] = True
+            pitch_dictionary = pitch_dictionary_loader()
+        return pitch_dictionary
+
+    def _get_term_dict() -> Optional[TermDictionary]:
+        nonlocal term_dictionary
+        if term_dictionary is None and term_dictionary_loader and "term" not in _resolved:
+            _resolved["term"] = True
+            term_dictionary = term_dictionary_loader()
+        return term_dictionary
 
     # Build the search query for notes in the specified decks
     if decks:
@@ -204,14 +238,15 @@ def update_notes(
         dict_form = None
         term_entry = None
 
-        if term_dictionary is not None:
+        td = _get_term_dict()
+        if td is not None:
             dict_form = deinflect(
                 clean_expression,
-                exists_fn=term_dictionary.has_term,
+                exists_fn=td.has_term,
             )
             if dict_form is not None:
                 lookup_expression = dict_form
-                term_entry = term_dictionary.lookup(dict_form, reading)
+                term_entry = td.lookup(dict_form, reading)
 
         # Determine which fields need updating
         freq_current = _get_note_field(note, frequency_field)
@@ -291,45 +326,52 @@ def update_notes(
                     note[furigana_field] = furigana_val
                     changed = True
 
-        # Sentence furigana
+        # Sentence furigana (lazy-load term dict)
         if sentence_furigana_needs_update and sentence_furigana_field in note:
             raw_sentence = _get_note_field(note, sentence_field)
             if raw_sentence and not _field_is_empty(raw_sentence):
                 clean_sentence = re.sub(r"<[^>]+>", "", raw_sentence).strip()
-                if clean_sentence and term_dictionary is not None:
-                    furigana_sentence = add_sentence_furigana(clean_sentence, term_dictionary)
+                td_sent = _get_term_dict()
+                if clean_sentence and td_sent is not None:
+                    furigana_sentence = add_sentence_furigana(clean_sentence, td_sent)
                     if note[sentence_furigana_field] != furigana_sentence:
                         note[sentence_furigana_field] = furigana_sentence
                         changed = True
 
-        # Glossary update (uses all entries for the term, not just one)
-        if glossary_needs_update and glossary_field in note and term_dictionary is not None:
-            all_entries = term_dictionary.lookup_all(lookup_expression, reading)
-            if all_entries:
-                new_val = format_glossary(all_entries, term_dictionary.title)
-                if new_val and note[glossary_field] != new_val:
-                    note[glossary_field] = new_val
-                    changed = True
-
-        # Frequency updates (use deinflected form)
-        if (freq_needs_update or sort_needs_update) and dictionary is not None:
-            entry = dictionary.lookup(lookup_expression, reading)
-            if entry is not None:
-                if freq_needs_update and frequency_field in note:
-                    new_val = format_frequencies_field(dictionary.title, entry)
-                    if note[frequency_field] != new_val:
-                        note[frequency_field] = new_val
+        # Glossary update (lazy-load term dict, uses all entries)
+        if glossary_needs_update and glossary_field in note:
+            td_gloss = _get_term_dict()
+            if td_gloss is not None:
+                all_entries = td_gloss.lookup_all(lookup_expression, reading)
+                if all_entries:
+                    new_val = format_glossary(all_entries, td_gloss.title)
+                    if new_val and note[glossary_field] != new_val:
+                        note[glossary_field] = new_val
                         changed = True
 
-                if sort_needs_update and frequency_sort_field in note:
-                    new_val = format_frequency_sort_field(entry)
-                    if note[frequency_sort_field] != new_val:
-                        note[frequency_sort_field] = new_val
-                        changed = True
+        # Frequency updates (lazy-load freq dict)
+        if freq_needs_update or sort_needs_update:
+            fd = _get_dict()
+            if fd is not None:
+                entry = fd.lookup(lookup_expression, reading)
+                if entry is not None:
+                    if freq_needs_update and frequency_field in note:
+                        new_val = format_frequencies_field(fd.title, entry)
+                        if note[frequency_field] != new_val:
+                            note[frequency_field] = new_val
+                            changed = True
 
-        # Pitch accent updates (use deinflected form)
+                    if sort_needs_update and frequency_sort_field in note:
+                        new_val = format_frequency_sort_field(entry)
+                        if note[frequency_sort_field] != new_val:
+                            note[frequency_sort_field] = new_val
+                            changed = True
+
+        # Pitch accent updates (lazy-load pitch or freq dict)
         if pitch_pos_needs_update or pitch_cat_needs_update:
-            pitch_src = pitch_dictionary if pitch_dictionary is not None else dictionary
+            pitch_src = _get_pitch_dict()
+            if pitch_src is None:
+                pitch_src = _get_dict()
             if pitch_src is not None:
                 pitch_entry = pitch_src.lookup_pitch(lookup_expression, reading)
             else:
@@ -344,8 +386,9 @@ def update_notes(
                 if pitch_cat_needs_update and pitch_categories_field in note:
                     # Determine if this is a verb/adjective from term dictionary
                     verb_or_adj = False
-                    if term_dictionary is not None:
-                        all_entries = term_dictionary.lookup_all(lookup_expression, reading)
+                    td_cat = _get_term_dict()
+                    if td_cat is not None:
+                        all_entries = td_cat.lookup_all(lookup_expression, reading)
                         word_classes = []
                         for te in all_entries:
                             if te.rules:
